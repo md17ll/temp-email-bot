@@ -20,13 +20,45 @@ async function probeDatabase(env) {
   // Deliberately never query migration tables or access real bot user data.
   return true;
 }
+async function responseSample(response, limit=8192) {
+  // Read only a bounded sample. Never return the raw page to Telegram or logs.
+  const reader=response.body?.getReader();
+  if (!reader) return '';
+  const decoder=new TextDecoder();let text='',used=0;
+  try {while(used<limit){const {done,value}=await reader.read();if(done)break;const chunk=value.subarray(0,limit-used);used+=chunk.byteLength;text+=decoder.decode(chunk,{stream:true});}text+=decoder.decode();}
+  catch {} finally {try {await reader.cancel();}catch{};try {reader.releaseLock();}catch{}}
+  return text;
+}
+async function describeMailError(response) {
+  const h=response.headers;
+  const serverRaw=(h.get('server')??'').trim();
+  const server=/^[A-Za-z0-9._ /()-]{1,60}$/.test(serverRaw)?serverRaw:'غير متاح';
+  const rayRaw=(h.get('cf-ray')??'').trim();
+  const ray=/^[a-f0-9]{12,32}(?:-[A-Z]{3})?$/i.test(rayRaw)?rayRaw:'غير متاح';
+  const typeRaw=(h.get('content-type')??'').split(';')[0].trim().toLowerCase();
+  const type=/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(typeRaw)?typeRaw:'غير متاح';
+  const challenge=(h.get('cf-mitigated')??'').toLowerCase()==='challenge';
+  const sample=await responseSample(response);
+  const text=sample.replace(/<[^>]*>/g,' ').replace(/&nbsp;/gi,' ');
+  const code=text.match(/(?:error(?:\s+code)?|(?:خطأ))\s*[:#-]?\s*(1[0-9]{3})\b/i)?.[1];
+  const cfPage=/cloudflare ray id|cloudflare\.com\/5xx-error-landing|cloudflare\s*error|cf-error-details|cf-error-code|attention required\s*\|\s*cloudflare|error\s*\|\s*cloudflare/i.test(sample);
+  const branded=challenge||cfPage;
+  let source='مصدر الرفض غير محسوم';
+  if(challenge)source='Cloudflare challenge';
+  else if(cfPage)source='صفحة حماية Cloudflare';
+  else if(type.includes('json'))source='استجابة JSON من الخادم أو API';
+  else if(server.toLowerCase()==='cloudflare')source='مرّ الرد عبر Cloudflare؛ سبب الرفض غير محسوم';
+  const details=['النوع: '+source,'Server: '+server,'Content-Type: '+type,'Ray ID: '+ray];
+  if(code&&branded)details.push('Cloudflare code: '+code);
+  return details.join('\n');
+}
 async function probeMail(fetchImpl=fetch) {
   let response;
   try {
     // Match the provider's documented JSON-LD format and original bot endpoint.
     response=await fetchImpl('https://api.mail.tm/domains',{headers:{Accept:'application/ld+json','User-Agent':'TelegramTempMailBot/3.1'},redirect:'error',signal:AbortSignal.timeout(12000)});
   } catch(e) { return {ok:false, code:e?.name==='TimeoutError'||e?.name==='AbortError'?'TIMEOUT':'NETWORK'}; }
-  if (!response.ok) return {ok:false, code:'HTTP '+response.status};
+  if (!response.ok) return {ok:false, code:'HTTP '+response.status, detail:await describeMailError(response)};
   let data;
   try {data=await response.json();} catch {return {ok:false,code:'INVALID_JSON'};}
   const domains=Array.isArray(data)?data:(data?.['hydra:member']??data?.member??data?.data);
@@ -60,7 +92,7 @@ async function handle(request,env, fetchImpl=fetch) {
       await telegram(env,chatId,good?'اتصال D1 ناجح ✅':'اتصال D1 غير جاهز ❌',fetchImpl);
     } else if (text==='/mail') {
       const result=await probeMail(fetchImpl);
-      await telegram(env,chatId,result.ok?'الاتصال بمزود البريد ناجح ✅\nعدد النطاقات المتاحة: '+result.count:'مزود البريد غير متاح حالياً ❌\nالتشخيص: '+result.code,fetchImpl);
+      await telegram(env,chatId,result.ok?'الاتصال بمزود البريد ناجح ✅\nعدد النطاقات المتاحة: '+result.count:'مزود البريد غير متاح حالياً ❌\nالتشخيص: '+result.code+(result.detail?'\n'+result.detail:''),fetchImpl);
     } else await telegram(env,chatId,'النسخة التجريبية: /start /db /mail',fetchImpl);
     return reply({ok:true});
   } catch { return reply({status:'temporary_failure'},503); }
