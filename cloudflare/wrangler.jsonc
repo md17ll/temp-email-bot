@@ -2,5 +2,12 @@
   "name": "temp-email-bot-test",
   "main": "staging-worker.mjs",
   "compatibility_date": "2026-12-24",
-  "workers_dev": true
+  "workers_dev": true,
+  "keep_vars": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "temp-email-db"
+    }
+  ]
 }

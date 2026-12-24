@@ -21,12 +21,19 @@ async function probeDatabase(env) {
   return true;
 }
 async function probeMail(fetchImpl=fetch) {
-  const response=await fetchImpl('https://api.mail.tm/domains?page=1',{headers:{Accept:'application/json'},redirect:'error'});
-  if (!response.ok) throw new Error('Mail service unavailable');
-  const data=await response.json();
-  const domains=data['hydra:member'];
-  if (!Array.isArray(domains)||!domains.some(d=>d.isActive)) throw new Error('No active mail domain');
-  return true;
+  let response;
+  try {
+    // Match the provider's documented JSON-LD format and original bot endpoint.
+    response=await fetchImpl('https://api.mail.tm/domains',{headers:{Accept:'application/ld+json','User-Agent':'TelegramTempMailBot/3.1'},redirect:'error',signal:AbortSignal.timeout(12000)});
+  } catch(e) { return {ok:false, code:e?.name==='TimeoutError'||e?.name==='AbortError'?'TIMEOUT':'NETWORK'}; }
+  if (!response.ok) return {ok:false, code:'HTTP '+response.status};
+  let data;
+  try {data=await response.json();} catch {return {ok:false,code:'INVALID_JSON'};}
+  const domains=Array.isArray(data)?data:(data?.['hydra:member']??data?.member??data?.data);
+  if (!Array.isArray(domains)) return {ok:false,code:'UNEXPECTED_FORMAT'};
+  const active=domains.filter(d=>typeof d?.domain==='string'&&d.domain.length>0&&d.isActive!==false&&d.isPrivate!==true);
+  if (!active.length) return {ok:false,code:'NO_PUBLIC_DOMAINS'};
+  return {ok:true,count:active.length};
 }
 async function telegram(env, chatId, text, fetchImpl=fetch) {
   if (!env.BOT_TOKEN || !/^\d+:[A-Za-z0-9_-]+$/.test(env.BOT_TOKEN)) throw new Error('Bot token missing');
@@ -52,8 +59,8 @@ async function handle(request,env, fetchImpl=fetch) {
       let good=false;try {good=await probeDatabase(env);}catch{}
       await telegram(env,chatId,good?'اتصال D1 ناجح ✅':'اتصال D1 غير جاهز ❌',fetchImpl);
     } else if (text==='/mail') {
-      let good=false;try {good=await probeMail(fetchImpl);}catch{}
-      await telegram(env,chatId,good?'الاتصال بمزود البريد ناجح ✅':'مزود البريد غير متاح حالياً ❌',fetchImpl);
+      const result=await probeMail(fetchImpl);
+      await telegram(env,chatId,result.ok?'الاتصال بمزود البريد ناجح ✅\nعدد النطاقات المتاحة: '+result.count:'مزود البريد غير متاح حالياً ❌\nالتشخيص: '+result.code,fetchImpl);
     } else await telegram(env,chatId,'النسخة التجريبية: /start /db /mail',fetchImpl);
     return reply({ok:true});
   } catch { return reply({status:'temporary_failure'},503); }
