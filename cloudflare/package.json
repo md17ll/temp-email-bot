@@ -1,0 +1,12 @@
+{
+  "name": "temp-email-bot-cloudflare-staging",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test staging.test.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.119.0"
+  }
+}
