@@ -21,13 +21,24 @@ async function probeDatabase(env) {
   return true;
 }
 async function responseSample(response, limit=8192) {
-  // Read only a bounded sample. Never return the raw page to Telegram or logs.
+  // Bounded diagnostic only: never return upstream body contents to Telegram or logs.
   const reader=response.body?.getReader();
-  if (!reader) return '';
-  const decoder=new TextDecoder();let text='',used=0;
-  try {while(used<limit){const {done,value}=await reader.read();if(done)break;const chunk=value.subarray(0,limit-used);used+=chunk.byteLength;text+=decoder.decode(chunk,{stream:true});}text+=decoder.decode();}
-  catch {} finally {try {await reader.cancel();}catch{};try {reader.releaseLock();}catch{}}
-  return text;
+  if (!reader) return {text:'',bytes:0,capped:false,readError:false};
+  const decoder=new TextDecoder();
+  let text='',bytes=0,capped=false,readError=false;
+  try {
+    while(bytes<limit){
+      const {done,value}=await reader.read();
+      if(done)break;
+      const chunk=value.subarray(0,limit-bytes);
+      bytes+=chunk.byteLength;
+      text+=decoder.decode(chunk,{stream:true});
+      if(bytes===limit)capped=true;
+    }
+    text+=decoder.decode();
+  } catch {readError=true;}
+  finally {try {await reader.cancel();}catch{};try {reader.releaseLock();}catch{}}
+  return {text,bytes,capped,readError};
 }
 async function describeMailError(response) {
   const h=response.headers;
@@ -37,8 +48,10 @@ async function describeMailError(response) {
   const ray=/^[a-f0-9]{12,32}(?:-[A-Z]{3})?$/i.test(rayRaw)?rayRaw:'غير متاح';
   const typeRaw=(h.get('content-type')??'').split(';')[0].trim().toLowerCase();
   const type=/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(typeRaw)?typeRaw:'غير متاح';
-  const challenge=(h.get('cf-mitigated')??'').toLowerCase()==='challenge';
-  const sample=await responseSample(response);
+  const mitigated=h.get('cf-mitigated');
+  const challenge=(mitigated??'').toLowerCase()==='challenge';
+  const mitigation=challenge?'challenge':mitigated===null?'absent':'other';
+  const {text:sample,bytes,capped,readError}=await responseSample(response);
   const text=sample.replace(/<[^>]*>/g,' ').replace(/&nbsp;/gi,' ');
   const code=text.match(/(?:error(?:\s+code)?|(?:خطأ))\s*[:#-]?\s*(1[0-9]{3})\b/i)?.[1];
   const cfPage=/cloudflare ray id|cloudflare\.com\/5xx-error-landing|cloudflare\s*error|cf-error-details|cf-error-code|attention required\s*\|\s*cloudflare|error\s*\|\s*cloudflare/i.test(sample);
@@ -48,15 +61,25 @@ async function describeMailError(response) {
   else if(cfPage)source='صفحة حماية Cloudflare';
   else if(type.includes('json'))source='استجابة JSON من الخادم أو API';
   else if(server.toLowerCase()==='cloudflare')source='مرّ الرد عبر Cloudflare؛ سبب الرفض غير محسوم';
-  const details=['النوع: '+source,'Server: '+server,'Content-Type: '+type,'Ray ID: '+ray];
+  const bodyKind=bytes===0?'empty':/^\s*(?:<!doctype\s+html|<html|<head|<body)/i.test(sample)?'HTML':/^\s*[\[{]/.test(sample)?'JSON-like':'text/other';
+  const lengthRaw=h.get('content-length')??'';
+  const length=/^\d{1,15}$/.test(lengthRaw)?lengthRaw:'unknown';
+  const cacheRaw=(h.get('cf-cache-status')??'').trim().toUpperCase();
+  const cache=/^(HIT|MISS|DYNAMIC|BYPASS|EXPIRED|STALE|REVALIDATED|UPDATING|NONE|UNKNOWN)$/.test(cacheRaw)?cacheRaw:'unknown';
+  // Only allowlisted signals, never raw bodies, cookies or arbitrary headers.
+  const signals=[];
+  if(/\b(?:access denied|forbidden)\b/i.test(text))signals.push('access-denied');
+  if(/\b(?:rate limit|too many requests)\b/i.test(text))signals.push('rate-limit-text');
+  if(/\b(?:unauthorized|authentication required)\b/i.test(text))signals.push('auth-text');
+  const details=['Probe: mail-v2','النوع: '+source,'Server: '+server,'Content-Type: '+type,'Ray ID: '+ray,'CF-Mitigated: '+mitigation,'CF-Cache-Status: '+cache,'Content-Length: '+length,'Body: '+bodyKind+' | '+bytes+' bytes sampled'+(capped?' (cap reached)':'')+(readError?' (read error)':''),'Signals: '+(signals.length?signals.join(', '):'none')];
   if(code&&branded)details.push('Cloudflare code: '+code);
   return details.join('\n');
 }
 async function probeMail(fetchImpl=fetch) {
   let response;
   try {
-    // Match the provider's documented JSON-LD format and original bot endpoint.
-    response=await fetchImpl('https://api.mail.tm/domains',{headers:{Accept:'application/ld+json','User-Agent':'TelegramTempMailBot/3.1'},redirect:'error',signal:AbortSignal.timeout(12000)});
+    // Match the original Python requests client's default Accept and its legitimate app identifier.
+    response=await fetchImpl('https://api.mail.tm/domains',{headers:{Accept:'*/*','User-Agent':'TelegramTempMailBot/3.1'},redirect:'error',signal:AbortSignal.timeout(12000)});
   } catch(e) { return {ok:false, code:e?.name==='TimeoutError'||e?.name==='AbortError'?'TIMEOUT':'NETWORK'}; }
   if (!response.ok) return {ok:false, code:'HTTP '+response.status, detail:await describeMailError(response)};
   let data;
