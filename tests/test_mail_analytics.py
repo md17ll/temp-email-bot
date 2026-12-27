@@ -205,6 +205,7 @@ class SmartScheduleDatabaseTests(DatabaseTests):
         self.assertTrue(analytics.save_mailbox_snapshot(connect, 55, address, []))
         self.assertEqual(analytics.scheduled_work(connect)["due_count"], 0)
         users = {"55": {"emails": [{"address": address}, {"address": "fail@mail.tm"}]}}
+        users = SimpleNamespace(get=users.get, scan_targets=lambda: {address: 55, "fail@mail.tm": 55})
         fetch = Mock(side_effect=[[], {"messages": None, "error": "http_429"}])
         state = {}
         with patch.object(analytics, "POLL_PAUSE_SECONDS", 0):
@@ -364,7 +365,8 @@ class ResourceEfficiencyTests(unittest.TestCase):
 
         fake.scan_once = scan
         scope = dict(asyncio=asyncio, mail_analytics=fake, get_db_connection=Mock(),
-                     user_database={}, fetch_complete_mailbox_for_analytics=Mock(),
+                     user_database=SimpleNamespace(counts=lambda: (0, 0, 0)), database=Mock(),
+                     fetch_complete_mailbox_for_analytics=Mock(),
                      InlineKeyboardButton=Mock(), InlineKeyboardMarkup=Mock(), telegram_html=str)
         exec(compile(ast.Module(body=functions, type_ignores=[]), "telegram_bot.py", "exec"), scope)
 
@@ -385,7 +387,7 @@ class ResourceEfficiencyTests(unittest.TestCase):
 
     def test_no_targets_do_not_consume_lock_or_contact_provider(self):
         connect_mock, fetch = Mock(), Mock()
-        asyncio.run(analytics.scan_once(connect_mock, {}, fetch, {}))
+        asyncio.run(analytics.scan_once(connect_mock, SimpleNamespace(scan_targets=dict), fetch, {}))
         connect_mock.assert_not_called()
         fetch.assert_not_called()
 
@@ -404,7 +406,7 @@ class ResourceEfficiencyTests(unittest.TestCase):
         saved = []
         scope = {
             "get_user_data": lambda user_id: records[str(user_id)],
-            "user_database": records,
+            "user_database": SimpleNamespace(serialized=lambda fn: fn),
             "save_single_user": lambda uid, row: saved.append((uid, row.copy())),
         }
         exec(compile(ast.Module(body=[fn], type_ignores=[]),

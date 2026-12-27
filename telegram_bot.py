@@ -26,9 +26,9 @@ from collections import deque
 from datetime import timedelta, timezone
 from html import escape, unescape
 
-import psycopg2
 import requests
 import mail_analytics
+from bot_storage import Database, Members
 from psycopg2.extras import Json, RealDictCursor
 from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -158,12 +158,15 @@ def InlineKeyboardButton(text, *args, style=None, transparent=False, **kwargs):
 
 # ================== قاعدة البيانات ==================
 
+database = Database(DATABASE_URL)
+
+
 def get_db_connection():
     try:
         if not DATABASE_URL:
             print("❌ DATABASE_URL غير موجود")
             return None
-        return psycopg2.connect(DATABASE_URL)
+        return database.acquire()
     except Exception as e:
         print(f"❌ خطأ في الاتصال بقاعدة البيانات: {e}")
         return None
@@ -275,33 +278,6 @@ def init_database():
         conn.close()
 
 
-def load_user_data():
-    conn = get_db_connection()
-    if not conn:
-        return {}
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("SELECT telegram_id, language, first_name, last_name, username, emails FROM bot_users")
-            rows = cur.fetchall()
-
-        user_data = {}
-        for row in rows:
-            user_id = str(row["telegram_id"])
-            user_data[user_id] = {
-                "lang": "ar",
-                "first_name": row.get("first_name", "") or "",
-                "last_name": row.get("last_name", "") or "",
-                "username": row.get("username", "") or "",
-                "emails": row.get("emails") or [],
-            }
-        return user_data
-    except Exception as e:
-        print(f"❌ خطأ في تحميل البيانات: {e}")
-        return {}
-    finally:
-        conn.close()
-
-
 def save_single_user(telegram_id, user_info) -> bool:
     conn = get_db_connection()
     if not conn:
@@ -328,6 +304,7 @@ def save_single_user(telegram_id, user_info) -> bool:
                 Json(user_info.get("emails", [])),
             ))
             conn.commit()
+            user_database.remember(telegram_id, user_info)
             return True
     except Exception as e:
         print(f"❌ خطأ في حفظ البيانات: {e}")
@@ -886,6 +863,10 @@ def _db_row_to_user_info(row) -> dict:
     }
 
 
+user_database = Members(get_db_connection, _db_row_to_user_info)
+
+
+@user_database.serialized
 def find_user_by_username_or_id(search_value: str):
     """البحث عن العضو من PostgreSQL مباشرة، ثم مزامنة نسخة الذاكرة."""
     query = str(search_value or "").strip().lstrip("@").lower()
@@ -921,24 +902,17 @@ def find_user_by_username_or_id(search_value: str):
             if row:
                 user_id = int(row["telegram_id"])
                 info = _db_row_to_user_info(row)
-                user_database[str(user_id)] = info
+                user_database.remember(user_id, info)
                 return user_id, info
         except Exception as error:
             print(f"⚠️ فشل البحث عن العضو في قاعدة البيانات: {error}")
         finally:
             conn.close()
 
-    # احتياط عند تعذر الاتصال المؤقت بقاعدة البيانات.
-    if query.isdigit() and query in user_database:
-        return int(query), user_database[query]
-
-    for uid, info in user_database.items():
-        username = str((info or {}).get("username") or "").lower()
-        if username and username == query:
-            return int(uid), info
     return None
 
 
+@user_database.serialized
 def clear_user_emails(user_id: int):
     """حذف إيميلات العضو من PostgreSQL مباشرة وتحديث الذاكرة فوراً."""
     conn = get_db_connection()
@@ -975,7 +949,7 @@ def clear_user_emails(user_id: int):
 
         info = _db_row_to_user_info(row)
         info["emails"] = []
-        user_database[str(user_id)] = info
+        user_database.remember(user_id, info)
         delete_email_seen_records(addresses)
         return True, len(old_emails)
     except Exception as error:
@@ -1588,16 +1562,21 @@ def refresh_user_email_token_detailed(user_id: int, email_index: int):
     if email_index < 0 or email_index >= len(emails):
         return {"token": None, "error": "email_missing", "status": None}
 
-    result = refresh_email_token_data_detailed(emails[email_index])
-    token = result.get("token")
-    if not token:
+    refreshed = dict(emails[email_index])
+    result = refresh_email_token_data_detailed(refreshed)
+    if not result.get("token"):
         return result
 
-    data = get_user_data(user_id)
-    user_database[str(user_id)] = data
-    if not save_single_user(str(user_id), data):
-        print(f"⚠️ تم تجديد التوكن لكن تعذر حفظه للمستخدم {user_id}")
-    return result
+    # No member lock during network I/O. Merge only the refreshed mailbox.
+    with user_database.lock:
+        data = user_database.get(user_id)
+        for record in (data or {}).get("emails", []):
+            if record.get("address") == refreshed.get("address"):
+                record.update(refreshed)
+                if not save_single_user(str(user_id), data):
+                    print(f"⚠️ تم تجديد التوكن لكن تعذر حفظه للمستخدم {user_id}")
+                return result
+    return {"token": None, "error": "email_missing", "status": None}
 
 
 def refresh_user_email_token(user_id: int, email_index: int):
@@ -1959,7 +1938,7 @@ def launch_manual_scan(application):
     state["state"] = "بدء الفحص اليدوي"
     application.bot_data["mail_analytics_task"] = asyncio.create_task(
         mail_analytics.scan_once(get_db_connection, user_database,
-                                 fetch_complete_mailbox_for_analytics, state)
+                                 fetch_complete_mailbox_for_analytics, state, database.dedicated)
     )
 
 
@@ -1968,6 +1947,7 @@ async def stop_mail_analytics(application):
     if task:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+    database.shutdown()
 
 
 async def show_mail_analytics(query, data: str, scan_status=None):
@@ -1997,9 +1977,7 @@ async def show_mail_analytics(query, data: str, scan_status=None):
             text, reply_markup=InlineKeyboardMarkup(rows), parse_mode="HTML"
         )
 
-    saved_email_count = sum(
-        len(member.get("emails") or []) for member in user_database.values()
-    )
+    saved_email_count = 0
     overview = await asyncio.to_thread(mail_analytics.read_overview, get_db_connection)
     if overview is None:
         await display(
@@ -2009,6 +1987,8 @@ async def show_mail_analytics(query, data: str, scan_status=None):
         )
         return
 
+    if data in ("ma_home", "ma_diagnostics"):
+        _, _, saved_email_count = await asyncio.to_thread(user_database.counts)
     completed = overview.get("completed")
     last_pass = completed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if completed else "لا يوجد فحص يدوي مكتمل"
     if "processed" not in scan_status:
@@ -2195,17 +2175,11 @@ async def show_mail_analytics(query, data: str, scan_status=None):
 
 init_database()
 forwarding_enabled = get_setting("forwarding_enabled", "0") == "1"
-user_database = load_user_data()
+
 
 
 def get_user_data(user_id):
-    uid = str(user_id)
-    if uid not in user_database:
-        user_database[uid] = {"lang": "ar", "emails": []}
-        save_single_user(uid, user_database[uid])
-    else:
-        user_database[uid]["lang"] = "ar"
-    return user_database[uid]
+    return user_database.get_or_create(user_id)
 
 
 def get_user_emails(user_id):
@@ -2216,6 +2190,7 @@ def get_user_language(_user_id):
     return "ar"
 
 
+@user_database.serialized
 def update_user_info(user_id, user):
     if user is None:
         return
@@ -2231,10 +2206,10 @@ def update_user_info(user_id, user):
     if all(data.get(key, "") == value for key, value in changes.items()):
         return
     data.update(changes)
-    user_database[str(user_id)] = data
     save_single_user(str(user_id), data)
 
 
+@user_database.serialized
 def set_user_language(user_id, _lang="ar", user=None):
     """للتوافق مع البيانات القديمة؛ اللغة ثابتة دائماً على العربية."""
     data = get_user_data(user_id)
@@ -2243,24 +2218,23 @@ def set_user_language(user_id, _lang="ar", user=None):
         data["first_name"] = user.first_name or ""
         data["last_name"] = user.last_name or ""
         data["username"] = user.username or ""
-    user_database[str(user_id)] = data
     save_single_user(str(user_id), data)
 
 
+@user_database.serialized
 def add_user_email(user_id, email, token, password=None):
     data = get_user_data(user_id)
     email_record = {"address": email, "token": token}
     if password:
         email_record["password"] = password
     data.setdefault("emails", []).append(email_record)
-    user_database[str(user_id)] = data
     save_single_user(str(user_id), data)
 
 
+@user_database.serialized
 def remove_user_email(user_id, email):
     data = get_user_data(user_id)
     data["emails"] = [item for item in data.get("emails", []) if item.get("address") != email]
-    user_database[str(user_id)] = data
     if save_single_user(str(user_id), data):
         delete_email_seen_records([email])
 
@@ -2290,7 +2264,7 @@ async def register_user_activity(context: ContextTypes.DEFAULT_TYPE, user) -> bo
     if user is None:
         return False
 
-    is_new = str(user.id) not in user_database
+    is_new = user_database.get(user.id) is None
     update_user_info(user.id, user)
     if user.id == ADMIN_ID and user.username and not get_admin_contact_username():
         set_setting("admin_contact_username", user.username)
@@ -2509,14 +2483,6 @@ def get_admin_panel_keyboard(_lang, user_id):
         [InlineKeyboardButton(get_text("ar", "btn_back"), callback_data="back_to_menu", style="primary")],
     ])
     return InlineKeyboardMarkup(keyboard)
-
-
-def paginate_member_items(items, requested_page: int):
-    total_items = len(items)
-    total_pages = max(1, (total_items + MEMBERS_PAGE_SIZE - 1) // MEMBERS_PAGE_SIZE)
-    page = min(max(0, int(requested_page)), total_pages - 1)
-    start = page * MEMBERS_PAGE_SIZE
-    return items[start:start + MEMBERS_PAGE_SIZE], page, total_pages
 
 
 def get_member_pages_keyboard(prefix: str, page: int, total_pages: int):
@@ -3987,9 +3953,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "stats_general":
         if not is_admin(user_id):
             return
-        total_users = len(user_database)
-        total_emails = sum(len(u.get("emails", [])) for u in user_database.values())
-        active_users = sum(1 for u in user_database.values() if len(u.get("emails", [])) > 0)
+        total_users, active_users, total_emails = await asyncio.to_thread(user_database.counts)
         text = (
             "📊 الإحصائيات العامة\n\n"
             f"👥 إجمالي المستخدمين: {total_users}\n"
@@ -4163,7 +4127,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(user_id):
             return
         context.user_data["waiting_for"] = "broadcast_all"
-        await query.edit_message_text(f"📢 أرسل رسالة الإذاعة للكل\n\n⚠️ سيتم إرسالها لـ {len(user_database)} مستخدم",
+        total_users, _, _ = await asyncio.to_thread(user_database.counts)
+        await query.edit_message_text(f"📢 أرسل رسالة الإذاعة للكل\n\n⚠️ سيتم إرسالها لـ {total_users} مستخدم",
                                       reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(get_text(lang, "btn_back"), callback_data="section_broadcast")]]))
         return
 
@@ -4171,7 +4136,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(user_id):
             return
         context.user_data["waiting_for"] = "broadcast_active"
-        active_count = sum(1 for u in user_database.values() if len(u.get("emails", [])) > 0)
+        _, active_count, _ = await asyncio.to_thread(user_database.counts)
         await query.edit_message_text(f"📢 أرسل رسالة الإذاعة للنشطين فقط\n\n👥 النشطين: {active_count}",
                                       reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(get_text(lang, "btn_back"), callback_data="section_broadcast")]]))
         return
@@ -4359,10 +4324,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "section_members":
         if not is_admin(user_id):
             return
-        total_users = len(user_database)
-        active_users = sum(1 for u in user_database.values() if len(u.get("emails", [])) > 0)
+        total_users, active_users, total_emails = await asyncio.to_thread(user_database.counts)
         inactive_users = total_users - active_users
-        total_emails = sum(len(u.get("emails", [])) for u in user_database.values())
         text = (
             "👥 إدارة الأعضاء\n\n"
             f"• إجمالي الأعضاء: {total_users}\n"
@@ -4395,13 +4358,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(user_id):
             return
         requested_page = int(data.rsplit("_", 1)[1]) if re.fullmatch(r"users_list_all_\d+", data) else 0
-        members, page, total_pages = paginate_member_items(list(user_database.items()), requested_page)
+        members, page, total_pages, total_members = await asyncio.to_thread(
+            user_database.page, requested_page, MEMBERS_PAGE_SIZE, "all"
+        )
         text = f"📋 قائمة كل الأعضاء — الصفحة {page + 1}/{total_pages}\n━━━━━━━━━━━━━━━\n\n"
         start_number = page * MEMBERS_PAGE_SIZE + 1
         for offset, (uid, info) in enumerate(members):
             name = (info.get("first_name") or "مجهول") + (f" {info.get('last_name')}" if info.get("last_name") else "")
             username = f"@{info.get('username')}" if info.get("username") else "—"
-            emails_count = len(info.get("emails", []))
+            emails_count = info["email_count"]
             status = "✅" if emails_count > 0 else "⚪"
             text += f"{start_number + offset}. {status} <b>{telegram_html(name)}</b>\n    🆔 {telegram_html(username)} | 📧 {emails_count}\n    ID: <code>{uid}</code>\n\n"
         if not members:
@@ -4415,15 +4380,16 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "users_list_active" or re.fullmatch(r"users_list_active_\d+", data):
         if not is_admin(user_id):
             return
-        active_members = [(uid, info) for uid, info in user_database.items() if len(info.get("emails", [])) > 0]
         requested_page = int(data.rsplit("_", 1)[1]) if re.fullmatch(r"users_list_active_\d+", data) else 0
-        members, page, total_pages = paginate_member_items(active_members, requested_page)
-        text = f"✅ الأعضاء النشطين ({len(active_members)}) — الصفحة {page + 1}/{total_pages}\n━━━━━━━━━━━━━━━\n\n"
+        members, page, total_pages, total_members = await asyncio.to_thread(
+            user_database.page, requested_page, MEMBERS_PAGE_SIZE, "active"
+        )
+        text = f"✅ الأعضاء النشطين ({total_members}) — الصفحة {page + 1}/{total_pages}\n━━━━━━━━━━━━━━━\n\n"
         start_number = page * MEMBERS_PAGE_SIZE + 1
         for offset, (uid, info) in enumerate(members):
             name = (info.get("first_name") or "مجهول") + (f" {info.get('last_name')}" if info.get("last_name") else "")
             username = f"@{info.get('username')}" if info.get("username") else "—"
-            emails_count = len(info.get("emails", []))
+            emails_count = info["email_count"]
             text += f"{start_number + offset}. <b>{telegram_html(name)}</b>\n    🆔 {telegram_html(username)} | 📧 {emails_count}\n    ID: <code>{uid}</code>\n\n"
         if not members:
             text += "لا يوجد أعضاء نشطون."
@@ -4436,12 +4402,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "users_list_top" or re.fullmatch(r"users_list_top_\d+", data):
         if not is_admin(user_id):
             return
-        sorted_users = sorted(
-            ((uid, info) for uid, info in user_database.items() if len(info.get("emails", [])) > 0),
-            key=lambda item: len(item[1].get("emails", [])), reverse=True,
-        )
         requested_page = int(data.rsplit("_", 1)[1]) if re.fullmatch(r"users_list_top_\d+", data) else 0
-        members, page, total_pages = paginate_member_items(sorted_users, requested_page)
+        members, page, total_pages, total_members = await asyncio.to_thread(
+            user_database.page, requested_page, MEMBERS_PAGE_SIZE, "top"
+        )
         text = f"🏆 الأكثر إيميلات — الصفحة {page + 1}/{total_pages}\n━━━━━━━━━━━━━━━\n\n"
         start_rank = page * MEMBERS_PAGE_SIZE + 1
         medals = ["🥇", "🥈", "🥉"]
@@ -4450,7 +4414,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             medal = medals[rank - 1] if rank <= 3 else f"{rank}."
             name = (info.get("first_name") or "مجهول") + (f" {info.get('last_name')}" if info.get("last_name") else "")
             username = f"@{info.get('username')}" if info.get("username") else "—"
-            emails_count = len(info.get("emails", []))
+            emails_count = info["email_count"]
             text += f"{medal} <b>{telegram_html(name)}</b>\n    🆔 {telegram_html(username)}\n    📧 {emails_count}\n    ID: <code>{uid}</code>\n\n"
         if not members:
             text += "لا توجد بيانات."
@@ -4989,7 +4953,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         wait_msg = await update.message.reply_text("⏳ جاري إرسال الإذاعة...")
         okc = 0
         fail = 0
-        for uid in list(user_database.keys()):
+        for uid in user_database.recipients():
             try:
                 await context.bot.send_message(
                     chat_id=int(uid),
@@ -5015,17 +4979,16 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         wait_msg = await update.message.reply_text("⏳ جاري إرسال الإذاعة للنشطين...")
         okc = 0
         fail = 0
-        for uid, info in user_database.items():
-            if len(info.get("emails", [])) > 0:
-                try:
-                    await context.bot.send_message(
-                        chat_id=int(uid),
-                        text=f"📢 رسالة من الإدارة:\n\n{msg_html}",
-                        parse_mode="HTML",
-                    )
-                    okc += 1
-                except:
-                    fail += 1
+        for uid in user_database.recipients(active=True):
+            try:
+                await context.bot.send_message(
+                    chat_id=int(uid),
+                    text=f"📢 رسالة من الإدارة:\n\n{msg_html}",
+                    parse_mode="HTML",
+                )
+                okc += 1
+            except:
+                fail += 1
         try:
             await wait_msg.delete()
         except:
@@ -5284,18 +5247,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         q = (update.message.text or "").strip().lower()
         context.user_data["waiting_for"] = None
 
-        results = []
-        for uid, info in user_database.items():
-            if q in uid:
-                results.append((uid, info))
-                continue
-            name = f"{info.get('first_name','')} {info.get('last_name','')}".lower()
-            if q and q in name:
-                results.append((uid, info))
-                continue
-            un = (info.get("username") or "").lower()
-            if q and q in un:
-                results.append((uid, info))
+        results = await asyncio.to_thread(user_database.search, q)
 
         if not results:
             await update.message.reply_text("❌ لم يتم العثور على عضو",
@@ -5306,7 +5258,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for uid, info in results[:10]:
             name = (info.get("first_name") or "مجهول") + (f" {info.get('last_name')}" if info.get("last_name") else "")
             username = f"@{info.get('username')}" if info.get("username") else "—"
-            emails_count = len(info.get("emails", []))
+            emails_count = info["email_count"]
             status = "✅ نشط" if emails_count > 0 else "⚪ غير نشط"
             text += f"👤 <b>{telegram_html(name)}</b>\n🆔 {telegram_html(username)}\n📧 {emails_count} | {status}\n🔢 ID: <code>{uid}</code>\n\n"
 

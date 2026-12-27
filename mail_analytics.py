@@ -633,23 +633,18 @@ def _save_completion(conn, status):
         """, (Json({key: status[key] for key in keys}),))
 
 
-async def scan_once(connect, user_database, fetch_all, status):
+async def scan_once(connect, user_database, fetch_all, status, lock_connect=None):
     """Only invoked by the admin button. Freeze the address list for one pass."""
     if status.get("wave_active"):
         return
     status["wave_active"] = True
     lock = None
     try:
-        targets = {}
-        for uid, member in list(user_database.items()):
-            for record in list(member.get("emails") or []):
-                address = str(record.get("address") or "").strip().lower()
-                if address:
-                    targets[address] = int(uid)
+        targets = await asyncio.to_thread(user_database.scan_targets)
         if not targets:
             status["state"] = "لا توجد إيميلات محفوظة للفحص"
             return
-        lock, reason = await asyncio.to_thread(_acquire_scan, connect)
+        lock, reason = await asyncio.to_thread(_acquire_scan, lock_connect or connect)
         if not lock:
             status["state"] = reason
             return
@@ -662,7 +657,7 @@ async def scan_once(connect, user_database, fetch_all, status):
                 return next((i for i, item in enumerate(records)
                              if str(item.get("address") or "").strip().lower() == address), None)
 
-            index = current_index()
+            index = await asyncio.to_thread(current_index)
             if index is None:
                 status["skipped"] += 1
                 status["processed"] += 1
@@ -675,7 +670,7 @@ async def scan_once(connect, user_database, fetch_all, status):
                 print(f"⚠️ خطأ فحص البريد للعضو {uid}: {type(error).__name__}")
                 result = {"messages": None, "error": "unexpected_error"}
 
-            if current_index() is None:
+            if await asyncio.to_thread(current_index) is None:
                 status["skipped"] += 1
                 status["processed"] += 1
                 continue
