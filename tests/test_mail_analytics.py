@@ -4,7 +4,7 @@ import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from datetime import datetime, timezone, timedelta
 
 import psycopg2
@@ -204,12 +204,33 @@ class SmartScheduleDatabaseTests(DatabaseTests):
         self.assertTrue(analytics.sync_schedule(connect, [(address, 55)]))
         self.assertTrue(analytics.save_mailbox_snapshot(connect, 55, address, []))
         self.assertEqual(analytics.scheduled_work(connect)["due_count"], 0)
-        accepted, detail = analytics.request_full_scan(connect)
-        self.assertTrue(accepted, detail)
-        self.assertEqual(analytics.scheduled_work(connect)["due_count"], 1)
-        accepted, detail = analytics.request_full_scan(connect)
-        self.assertFalse(accepted)
-        self.assertIn("انتظر", detail)
+        users = {"55": {"emails": [{"address": address}, {"address": "fail@mail.tm"}]}}
+        fetch = Mock(side_effect=[[], {"messages": None, "error": "http_429"}])
+        state = {}
+        with patch.object(analytics, "POLL_PAUSE_SECONDS", 0):
+            asyncio.run(analytics.scan_once(connect, users, fetch, state))
+        self.assertEqual(fetch.call_count, 2)
+        self.assertFalse(state["wave_active"])
+        self.assertTrue(analytics.initialize(connect))
+        overview = analytics.read_overview(connect)
+        self.assertIsNotNone(overview["completed"])
+        self.assertEqual(overview["summary"]["ok"], 1)
+        self.assertEqual(overview["summary"]["failed"], 1)
+        asyncio.run(analytics.scan_once(connect, users, fetch, state))
+        self.assertIn("انتظر", state["state"])
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_second_process_cannot_overlap_after_cooldown(self):
+        lock, reason = analytics._acquire_scan(connect)
+        self.assertIsNone(reason)
+        try:
+            with connect() as db, db.cursor() as cur:
+                cur.execute("UPDATE mail_analytics_control SET updated_at=NOW()-INTERVAL '1 day'")
+            other, reason = analytics._acquire_scan(connect)
+            self.assertIsNone(other)
+            self.assertIn("بالفعل", reason)
+        finally:
+            lock.close()
 
     def test_deletion_cleanup_retains_historical_total(self):
         address = "delete@mail.tm"
@@ -316,7 +337,8 @@ class DashboardScannerTests(unittest.TestCase):
         self.assertIn("ma_diagnostics", dashboard)
         self.assertIn("🆔 ID:", dashboard)
         self.assertIn("ma_scan_all", dashboard)
-        self.assertIn("كل 12 ساعة", dashboard)
+        self.assertIn("🔍 فحص الرسائل الآن", dashboard)
+        self.assertNotIn("كل 12 ساعة", dashboard)
         self.assertIn('callback_data=f"member_msg_', source)
         self.assertIn("get_user_message_content, target_id", source)
 
@@ -325,31 +347,47 @@ class DashboardScannerTests(unittest.TestCase):
 class ResourceEfficiencyTests(unittest.TestCase):
     """No Railway services or real mail.tm calls; preserve exact user behavior."""
 
-    def test_idle_deadline_never_misses_earlier_scan(self):
-        now = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
-        self.assertEqual(
-            analytics._next_idle_delay(now + timedelta(minutes=3), now), 180
+    def test_startup_refresh_and_double_click(self):
+        tree = ast.parse(Path("telegram_bot.py").read_text())
+        names = {"start_mail_analytics", "launch_manual_scan", "show_mail_analytics"}
+        functions = [node for node in tree.body if getattr(node, "name", "") in names]
+        fake = Mock()
+        fake.initialize.return_value = True
+        fake.read_overview.return_value = dict.fromkeys(
+            ("available", "members", "today", "inboxes", "lifetime"), 0
         )
-        self.assertEqual(
-            analytics._next_idle_delay(now + timedelta(hours=12), now), 600
-        )
-        self.assertEqual(
-            analytics._next_idle_delay(None, now), 600
-        )
-        self.assertEqual(
-            analytics._next_idle_delay(now - timedelta(seconds=3), now), 0.25
-        )
+        fake.read_overview.return_value["services"] = []
+        calls = []
 
-    def test_event_wakes_idle_scanner_without_another_worker(self):
+        async def scan(*args):
+            calls.append(args)
+
+        fake.scan_once = scan
+        scope = dict(asyncio=asyncio, mail_analytics=fake, get_db_connection=Mock(),
+                     user_database={}, fetch_complete_mailbox_for_analytics=Mock(),
+                     InlineKeyboardButton=Mock(), InlineKeyboardMarkup=Mock(), telegram_html=str)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "telegram_bot.py", "exec"), scope)
+
         async def scenario():
-            event = asyncio.Event()
-            task = asyncio.create_task(analytics._idle_wait(event, 600))
-            await asyncio.sleep(0)
-            event.set()
-            await asyncio.wait_for(task, 1)
-            self.assertFalse(event.is_set())
+            from unittest.mock import AsyncMock
+            app = SimpleNamespace(bot_data={})
+            await scope["start_mail_analytics"](app)
+            self.assertNotIn("mail_analytics_task", app.bot_data)
+            for view in ("ma_home", "ma_diagnostics", "ma_home"):
+                await scope["show_mail_analytics"](AsyncMock(), view, app.bot_data["mail_analytics_status"])
+            self.assertFalse(calls)
+            scope["launch_manual_scan"](app)
+            scope["launch_manual_scan"](app)
+            await app.bot_data["mail_analytics_task"]
+            self.assertEqual(len(calls), 1)
 
         asyncio.run(scenario())
+
+    def test_no_targets_do_not_consume_lock_or_contact_provider(self):
+        connect_mock, fetch = Mock(), Mock()
+        asyncio.run(analytics.scan_once(connect_mock, {}, fetch, {}))
+        connect_mock.assert_not_called()
+        fetch.assert_not_called()
 
     def test_member_profile_is_not_rewritten_without_change(self):
         tree = ast.parse(Path("telegram_bot.py").read_text(encoding="utf-8"))
@@ -385,8 +423,8 @@ class ResourceEfficiencyTests(unittest.TestCase):
         self.assertIn("get_chat_member(chat_identifier, user_id)", source)
         self.assertIn("channels=active_channels", source)
         self.assertIn("def get_missing_subscription_channels(", source)
-        self.assertIn("notify_schedule_change(owners_changed=True)", source)
-        self.assertIn("mail_analytics.notify_schedule_change()", source)
+        self.assertNotIn("notify_schedule_change", source)
+        self.assertEqual(source.count("launch_manual_scan(context.application)"), 1)
         self.assertIn("get_user_message_content", source)
         self.assertNotIn("run_repeating(", source)
         self.assertNotIn("job_queue.run_", source)

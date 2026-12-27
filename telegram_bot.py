@@ -23,7 +23,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from datetime import timedelta
+from datetime import timedelta, timezone
 from html import escape, unescape
 
 import psycopg2
@@ -864,6 +864,10 @@ def delete_email_seen_records(addresses) -> None:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM email_seen WHERE email_address = ANY(%s)", (clean_addresses,))
             conn.commit()
+            # There is no background reconciliation after a deletion.
+            for table in ("mail_analytics_live", "mail_analytics_scans", "mail_analytics_schedule"):
+                cur.execute(f"DELETE FROM {table} WHERE email_address = ANY(%s)", (clean_addresses,))
+            conn.commit()
     except Exception as e:
         print(f"⚠️ خطأ في تنظيف سجل الرسائل: {e}")
         conn.rollback()
@@ -917,10 +921,7 @@ def find_user_by_username_or_id(search_value: str):
             if row:
                 user_id = int(row["telegram_id"])
                 info = _db_row_to_user_info(row)
-                previous = user_database.get(str(user_id), {})
                 user_database[str(user_id)] = info
-                if previous.get("emails") != info.get("emails"):
-                    mail_analytics.notify_schedule_change(owners_changed=True)
                 return user_id, info
         except Exception as error:
             print(f"⚠️ فشل البحث عن العضو في قاعدة البيانات: {error}")
@@ -976,7 +977,6 @@ def clear_user_emails(user_id: int):
         info["emails"] = []
         user_database[str(user_id)] = info
         delete_email_seen_records(addresses)
-        mail_analytics.notify_schedule_change(owners_changed=True)
         return True, len(old_emails)
     except Exception as error:
         print(f"❌ فشل حذف إيميلات العضو من قاعدة البيانات: {error}")
@@ -1874,7 +1874,7 @@ def get_message_text(full: dict) -> str:
 
 
 # ================== فهرس إحصائيات البريد (مستقل عن عرض البريد المعتاد) ==================
-def fetch_complete_mailbox_for_analytics(user_id: int, email_index: int):
+def fetch_complete_mailbox_for_analytics(user_id: int, email_index: int, expected_address=None):
     """Retrieve an entire mail.tm inbox, with diagnostic errors.
 
     A partial or failed fetch is NEVER an empty inbox and can NEVER erase
@@ -1885,6 +1885,8 @@ def fetch_complete_mailbox_for_analytics(user_id: int, email_index: int):
 
     emails = get_user_emails(user_id)
     if email_index < 0 or email_index >= len(emails):
+        return result(error="email_missing")
+    if expected_address and str(emails[email_index].get("address") or "").strip().lower() != expected_address:
         return result(error="email_missing")
     token = emails[email_index].get("token")
     if not token:
@@ -1942,34 +1944,23 @@ def fetch_complete_mailbox_for_analytics(user_id: int, email_index: int):
 
 
 async def start_mail_analytics(application):
-    scan_status = {
-        "state": "تهيئة الفحص",
-        "total": 0,
-        "processed": 0,
-        "ok": 0,
-        "failed": 0,
-        "empty": 0,
-        "with_messages": 0,
-        "messages_found": 0,
-        "errors": {},
-        "examples": [],
-        "categories": {},
-        "wave_active": False,
-    }
+    scan_status = {"state": "الفحص يدوي فقط", "wave_active": False}
     application.bot_data["mail_analytics_status"] = scan_status
-    ok = await asyncio.to_thread(mail_analytics.initialize, get_db_connection)
-    if not ok:
+    if not await asyncio.to_thread(mail_analytics.initialize, get_db_connection):
         scan_status["state"] = "تعذر الاتصال بقاعدة البيانات"
-        print("⚠️ إحصائيات الرسائل غير مفعلة مؤقتاً؛ البوت الأساسي سيعمل كالمعتاد")
+
+
+def launch_manual_scan(application):
+    state = application.bot_data["mail_analytics_status"]
+    task = application.bot_data.get("mail_analytics_task")
+    if task is not None and not task.done():
+        state["notice"] = "يوجد فحص جارٍ بالفعل"
         return
-    scan_status["state"] = "بانتظار بدء الفحص"
+    state["state"] = "بدء الفحص اليدوي"
     application.bot_data["mail_analytics_task"] = asyncio.create_task(
-        mail_analytics.monitor_mailboxes(
-            get_db_connection, user_database, fetch_complete_mailbox_for_analytics,
-            scan_status,
-        )
+        mail_analytics.scan_once(get_db_connection, user_database,
+                                 fetch_complete_mailbox_for_analytics, state)
     )
-    print("✅ بدأت متابعة إحصائيات البريد تدريجياً")
 
 
 async def stop_mail_analytics(application):
@@ -2018,20 +2009,27 @@ async def show_mail_analytics(query, data: str, scan_status=None):
         )
         return
 
+    completed = overview.get("completed")
+    last_pass = completed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if completed else "لا يوجد فحص يدوي مكتمل"
+    if "processed" not in scan_status:
+        scan_status.update(overview.get("summary") or {})
+    categories = overview.get("categories") or {}
+    categories["new"] = max(0, saved_email_count - sum(
+        categories.get(key, 0) for key in ("active", "empty", "error")
+    ))
     services = overview["services"]
     if data == "ma_home":
         last = overview.get("last_scan")
-        last_text = last.strftime("%Y-%m-%d %H:%M UTC") if last else "لم يكتمل أي فحص بعد"
+        last_text = last.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if last else "لم يكتمل أي فحص بعد"
         scanned = int(scan_status.get("processed") or 0)
         total = int(scan_status.get("total") or 0)
         passed = int(scan_status.get("ok") or 0)
         failed = int(scan_status.get("failed") or 0)
-        categories = scan_status.get("categories") or {}
         notice = scan_status.pop("notice", "")
         text = (
             "📬 <b>إحصائيات الرسائل</b>\n\n"
             f"📨 وصل إجمالاً منذ بدء التسجيل: <b>{int(overview['lifetime'])}</b>\n"
-            f"📥 الرسائل الموجودة الآن: <b>{int(overview['available'])}</b>\n"
+            f"📥 الرسائل حسب آخر تحديث: <b>{int(overview['available'])}</b>\n"
             f"📧 إيميلات لديها رسائل: {int(overview['inboxes'])}\n"
             f"👥 أعضاء لديهم رسائل: {int(overview['members'])}\n"
             f"📅 رسائل اليوم (UTC): {int(overview['today'])}\n\n"
@@ -2040,11 +2038,12 @@ async def show_mail_analytics(query, data: str, scan_status=None):
             f"⚙️ الحالة: {telegram_html(scan_status.get('state', 'غير معروف'))}\n"
             f"📊 فُحص {scanned} من {total} | ✅ {passed} | ❌ {failed}\n"
             f"⏳ المتبقية: {max(0, total - scanned)}\n"
-            f"🕓 آخر فحص ناجح: {telegram_html(last_text)}\n\n"
-            "<b>🧠 نظام الفحص الذكي</b>\n"
-            f"📬 نشطة (كل 12 ساعة): {int(categories.get('active') or 0)}\n"
-            f"📭 فارغة (كل 3 أيام): {int(categories.get('empty') or 0)}\n"
-            f"🔑 أخطاء مؤجلة: {int(categories.get('error') or 0)}\n"
+            f"🕓 آخر تحديث ناجح لصندوق: {telegram_html(last_text)}\n\n"
+            f"🕓 آخر فحص يدوي مكتمل: {last_pass}\n"
+            "<b>🔍 الفحص يدوي فقط</b>\n"
+            f"📬 نشطة: {int(categories.get('active') or 0)}\n"
+            f"📭 فارغة: {int(categories.get('empty') or 0)}\n"
+            f"🔑 أخطاء الفحص: {int(categories.get('error') or 0)}\n"
             f"🆕 بانتظار الفحص الأول: {int(categories.get('new') or 0)}\n\n"
             + (f"📣 {telegram_html(notice)}\n\n" if notice else "")
             + "ℹ️ العدد التاريخي يشمل فقط الرسائل التي رصدها النظام، "
@@ -2059,7 +2058,7 @@ async def show_mail_analytics(query, data: str, scan_status=None):
                 "🩺 تفاصيل الفحص", callback_data="ma_diagnostics", transparent=True
             )],
             [InlineKeyboardButton(
-                "🔄 فحص شامل الآن", callback_data="ma_scan_all", transparent=True
+                "🔍 فحص الرسائل الآن", callback_data="ma_scan_all", transparent=True
             )],
             [InlineKeyboardButton(
                 "🔄 تحديث الإحصائيات", callback_data="ma_home", transparent=True
@@ -2086,9 +2085,6 @@ async def show_mail_analytics(query, data: str, scan_status=None):
             f"{telegram_html(item['error'])}"
             for item in examples
         ]
-        categories = scan_status.get("categories") or {}
-        next_check = scan_status.get("next_check")
-        due_time = next_check.strftime("%Y-%m-%d %H:%M UTC") if next_check else "لا يوجد موعد بعد"
         text = (
             "🩺 <b>تشخيص فحص mail.tm</b>\n\n"
             f"⚙️ الحالة: {status_name}\n"
@@ -2100,14 +2096,15 @@ async def show_mail_analytics(query, data: str, scan_status=None):
             f"📬 صناديق فيها رسائل: {int(scan_status.get('with_messages') or 0)}\n"
             f"📨 رسائل ظهرت بالدورة: {int(scan_status.get('messages_found') or 0)}\n"
             f"❌ فشل فحصها: {failures}\n"
+            f"⏭ تم تخطيها: {int(scan_status.get('skipped') or 0)}\n"
             f"⏳ المتبقية بالدورة: {max(0, total - processed)}\n"
-            f"🕓 آخر دورة مكتملة: {telegram_html(scan_status.get('last_completed') or 'لم تكتمل بعد')}\n\n"
-            "<b>🧠 الجدولة المحفوظة</b>\n"
-            f"📬 الإيميلات النشطة (12 ساعة): {int(categories.get('active') or 0)}\n"
-            f"📭 الفارغة (3 أيام): {int(categories.get('empty') or 0)}\n"
-            f"🔑 الأخطاء المؤجلة: {int(categories.get('error') or 0)}\n"
+            f"🕓 آخر دورة مكتملة: {last_pass}\n\n"
+            "<b>📊 النتائج المحفوظة</b>\n"
+            f"📬 الإيميلات النشطة: {int(categories.get('active') or 0)}\n"
+            f"📭 الفارغة: {int(categories.get('empty') or 0)}\n"
+            f"🔑 أخطاء الفحص: {int(categories.get('error') or 0)}\n"
             f"🆕 بانتظار أول فحص: {int(categories.get('new') or 0)}\n"
-            f"⏰ أقرب فحص مجدول: {telegram_html(due_time)}\n\n"
+            "🔍 الفحص يدوي فقط\n\n"
             "<b>أسباب الأخطاء بالدورة</b>\n"
             + ("\n".join(issue_lines) if issue_lines else "لا توجد أخطاء مسجلة بالدورة.")
             + "\n\n<b>أمثلة على الإيميلات التي تعذّر فحصها</b>\n"
@@ -2257,8 +2254,7 @@ def add_user_email(user_id, email, token, password=None):
         email_record["password"] = password
     data.setdefault("emails", []).append(email_record)
     user_database[str(user_id)] = data
-    if save_single_user(str(user_id), data):
-        mail_analytics.notify_schedule_change(owners_changed=True)
+    save_single_user(str(user_id), data)
 
 
 def remove_user_email(user_id, email):
@@ -2267,7 +2263,6 @@ def remove_user_email(user_id, email):
     user_database[str(user_id)] = data
     if save_single_user(str(user_id), data):
         delete_email_seen_records([email])
-        mail_analytics.notify_schedule_change(owners_changed=True)
 
 async def notify_admin_new_user(context: ContextTypes.DEFAULT_TYPE, user) -> None:
     """إشعار المشرف الرئيسي مرة واحدة عند دخول عضو جديد للبوت."""
@@ -4074,16 +4069,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         scan_status = context.application.bot_data.get("mail_analytics_status") or {}
         if data == "ma_scan_all":
-            if scan_status.get("wave_active"):
-                scan_status["notice"] = "يوجد فحص جاري. لا يمكن تشغيل فحص شامل ثانٍ فوقه."
-            else:
-                ok, message = await asyncio.to_thread(
-                    mail_analytics.request_full_scan, get_db_connection
-                )
-                scan_status["notice"] = message
-                if ok:
-                    scan_status["state"] = "تمت جدولة فحص شامل"
-                    mail_analytics.notify_schedule_change()
+            launch_manual_scan(context.application)
             data = "ma_home"
         await show_mail_analytics(query, data, scan_status)
         return

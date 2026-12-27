@@ -6,61 +6,15 @@ Only a hash of each previously observed message survives mail.tm deletion.
 import asyncio
 import hashlib
 import re
-import threading
-import time
 from collections import Counter
 from datetime import datetime, timezone
 
-from psycopg2.extras import RealDictCursor, execute_values
+from psycopg2.extras import Json, RealDictCursor, execute_values
 
 PAGE_SIZE = 8
 POLL_PAUSE_SECONDS = 3
 ACTIVE_HOURS = 12
 DORMANT_DAYS = 3
-# Maximum idle reconciliation; exact due dates can wake the worker sooner.
-SCHEDULER_IDLE_RECHECK_SECONDS = 600
-SCHEDULER_ERROR_RETRY_SECONDS = 30
-_WAKE_LOCK = threading.Lock()
-_WAKE_LOOP = None
-_WAKE_EVENT = None
-_OWNER_REVISION = 0
-
-
-def notify_schedule_change(owners_changed=False):
-    """Wake the one existing scanner without starting another task."""
-    global _OWNER_REVISION
-    with _WAKE_LOCK:
-        if owners_changed:
-            _OWNER_REVISION += 1
-        loop, event = _WAKE_LOOP, _WAKE_EVENT
-    if loop is not None and event is not None and not loop.is_closed():
-        try:
-            loop.call_soon_threadsafe(event.set)
-        except RuntimeError:
-            pass
-
-
-async def _idle_wait(event, delay):
-    try:
-        await asyncio.wait_for(event.wait(), timeout=max(0.25, float(delay)))
-    except asyncio.TimeoutError:
-        pass
-    finally:
-        event.clear()
-
-
-def _next_idle_delay(next_check, now=None):
-    """Respect the next PostgreSQL deadline without polling every 30 seconds."""
-    now = now or datetime.now(timezone.utc)
-    if next_check is None:
-        return SCHEDULER_IDLE_RECHECK_SECONDS
-    if next_check.tzinfo is None:
-        next_check = next_check.replace(tzinfo=timezone.utc)
-    return max(0.25, min(
-        SCHEDULER_IDLE_RECHECK_SECONDS,
-        (next_check - now).total_seconds(),
-    ))
-
 DUE_BATCH_SIZE = 50
 GLOBAL_429_PAUSE_SECONDS = 120
 MANUAL_SCAN_COOLDOWN_MINUTES = 20
@@ -201,6 +155,7 @@ def initialize(connect):
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
             """)
+            cur.execute("ALTER TABLE mail_analytics_control ADD COLUMN IF NOT EXISTS summary JSONB")
             # Reuse successful scans from before the scheduler existed. A
             # redeploy must not recheck thousands of already scanned boxes.
             cur.execute("""
@@ -412,6 +367,13 @@ def read_overview(connect):
                        (SELECT MAX(scanned_at) FROM mail_analytics_scans) AS last_scan
             """)
             result = dict(cur.fetchone())
+            cur.execute("SELECT updated_at, summary FROM mail_analytics_control "
+                        "WHERE name='manual_completed'")
+            completed = cur.fetchone()
+            result["completed"] = completed and completed["updated_at"]
+            result["summary"] = (completed and completed["summary"]) or {}
+            cur.execute("SELECT state, COUNT(*) AS n FROM mail_analytics_schedule GROUP BY state")
+            result["categories"] = {r["state"]: int(r["n"]) for r in cur.fetchall()}
             cur.execute("SELECT service, received_total FROM mail_analytics_totals")
             totals = {x["service"]: int(x["received_total"]) for x in cur.fetchall()}
             cur.execute("""
@@ -632,210 +594,141 @@ def defer_failed_mailbox(connect, owner_id, address, error_code):
         conn.close()
 
 
-def request_full_scan(connect):
-    """Schedule a full scan; reject rapid repeat clicks even after a redeploy."""
+def _acquire_scan(connect):
+    """Hold a session lock across the pass, without an idle transaction."""
     conn = connect()
     if not conn:
-        return False, "تعذر الاتصال بقاعدة البيانات"
+        return None, "تعذر الاتصال بقاعدة البيانات"
     try:
+        conn.autocommit = True
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(81722, 2026)")
-            cur.execute(
-                "SELECT updated_at FROM mail_analytics_control "
-                "WHERE name='manual_full_scan'"
-            )
-            row = cur.fetchone()
-            now = datetime.now(timezone.utc)
-            if row and (now - row[0]).total_seconds() < MANUAL_SCAN_COOLDOWN_MINUTES * 60:
-                conn.rollback()
-                return False, f"تم طلب فحص شامل مؤخراً؛ انتظر {MANUAL_SCAN_COOLDOWN_MINUTES} دقيقة"
-            cur.execute("UPDATE mail_analytics_schedule SET next_check_at=NOW()")
-            scheduled = int(cur.rowcount)
-            if scheduled < 1:
-                conn.rollback()
-                return False, "لا توجد إيميلات محفوظة للفحص"
+            cur.execute("SELECT pg_try_advisory_lock(81722, 2026)")
+            if not cur.fetchone()[0]:
+                conn.close()
+                return None, "يوجد فحص جارٍ بالفعل"
             cur.execute("""
-                INSERT INTO mail_analytics_control(name, updated_at)
+                INSERT INTO mail_analytics_control AS c(name, updated_at)
                 VALUES ('manual_full_scan', NOW())
                 ON CONFLICT(name) DO UPDATE SET updated_at=NOW()
-            """)
-        conn.commit()
-        return True, f"✅ تم جدولة فحص {scheduled} إيميل. سيبدأ تدريجياً."
-    except Exception as error:
-        conn.rollback()
-        print(f"⚠️ تعذر طلب الفحص الشامل: {error}")
-        return False, "تعذر جدولة الفحص الشامل"
-    finally:
+                WHERE c.updated_at <= NOW() - %s * INTERVAL '1 minute'
+                RETURNING updated_at
+            """, (MANUAL_SCAN_COOLDOWN_MINUTES,))
+            if cur.fetchone() is None:
+                conn.close()
+                return None, f"انتظر {MANUAL_SCAN_COOLDOWN_MINUTES} دقيقة بين طلبات الفحص"
+        return conn, None
+    except Exception:
         conn.close()
+        raise
 
-async def monitor_mailboxes(connect, user_database, fetch_all, status=None):
-    """One persistent scanner: wake on changes, due dates, or periodic fallback.
 
-    Active boxes still scan every 12h, empty boxes every 72h. No parallel tasks.
-    """
-    global _WAKE_LOOP, _WAKE_EVENT
-    status = status if status is not None else {}
-    wake = asyncio.Event()
-    with _WAKE_LOCK:
-        _WAKE_LOOP = asyncio.get_running_loop()
-        _WAKE_EVENT = wake
-    known_owners = None
-    mailbox_map = {}
-    pairs = set()
-    last_owner_check = 0.0
-    last_owner_revision = -1
-    wave_active = False
-    await asyncio.sleep(10)
-    while True:
-        try:
-            with _WAKE_LOCK:
-                revision = _OWNER_REVISION
-            if (
-                known_owners is None
-                or revision != last_owner_revision
-                or time.monotonic() - last_owner_check >= SCHEDULER_IDLE_RECHECK_SECONDS
-            ):
-                # Rebuilding thousands of email dictionaries only when necessary
-                # avoids thousands of needless iterations per day.
-                mailbox_map = {}
-                for uid, member in list(user_database.items()):
-                    for index, record in enumerate(list(member.get("emails") or [])):
-                        address = str(record.get("address") or "").strip().lower()
-                        if address:
-                            mailbox_map[address] = (int(uid), index)
-                pairs = {(address, uid) for address, (uid, _) in mailbox_map.items()}
-                if pairs and pairs != known_owners:
-                    synced = await asyncio.to_thread(sync_schedule, connect, list(pairs))
-                    if not synced:
-                        status["state"] = "تعذر مزامنة جدول الفحص"
-                        await asyncio.sleep(SCHEDULER_ERROR_RETRY_SECONDS)
-                        continue
-                    known_owners = pairs
-                last_owner_revision = revision
-                last_owner_check = time.monotonic()
+def _save_completion(conn, status):
+    keys = ("cycle", "processed", "total", "ok", "failed", "empty",
+            "with_messages", "messages_found", "errors", "skipped")
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO mail_analytics_control(name, updated_at, summary)
+            VALUES ('manual_completed', NOW(), %s)
+            ON CONFLICT(name) DO UPDATE SET updated_at=NOW(), summary=EXCLUDED.summary
+        """, (Json({key: status[key] for key in keys}),))
 
-            if not pairs:
-                # Never spin on due rows from mailboxes that no longer exist.
-                # Keep stored rows intact if loading member data temporarily failed.
-                status["state"] = "بانتظار موعد الفحص"
-                status["pending_due"] = 0
-                await _idle_wait(wake, SCHEDULER_IDLE_RECHECK_SECONDS)
-                continue
 
-            work = await asyncio.to_thread(scheduled_work, connect)
-            if work is None:
-                status["state"] = "تعذر قراءة مواعيد الفحص"
-                await asyncio.sleep(SCHEDULER_ERROR_RETRY_SECONDS)
-                continue
+async def scan_once(connect, user_database, fetch_all, status):
+    """Only invoked by the admin button. Freeze the address list for one pass."""
+    if status.get("wave_active"):
+        return
+    status["wave_active"] = True
+    lock = None
+    try:
+        targets = {}
+        for uid, member in list(user_database.items()):
+            for record in list(member.get("emails") or []):
+                address = str(record.get("address") or "").strip().lower()
+                if address:
+                    targets[address] = int(uid)
+        if not targets:
+            status["state"] = "لا توجد إيميلات محفوظة للفحص"
+            return
+        lock, reason = await asyncio.to_thread(_acquire_scan, connect)
+        if not lock:
+            status["state"] = reason
+            return
+        status.update(state="جاري الفحص اليدوي", cycle=status.get("cycle", 0) + 1,
+                      total=len(targets), processed=0, ok=0, failed=0, skipped=0,
+                      empty=0, with_messages=0, messages_found=0, errors={}, examples=[])
+        for address, uid in targets.items():
+            def current_index():
+                records = user_database.get(str(uid), {}).get("emails") or []
+                return next((i for i, item in enumerate(records)
+                             if str(item.get("address") or "").strip().lower() == address), None)
 
-            status["categories"] = work["categories"]
-            status["next_check"] = work["next_check"]
-            due = work["due_count"]
-
-            if not due:
-                if wave_active:
-                    status["state"] = "اكتملت الدورة"
-                    status["last_completed"] = datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%d %H:%M UTC"
-                    )
-                    wave_active = False
-                    status["wave_active"] = False
-                else:
-                    status["state"] = "بانتظار موعد الفحص"
-                status["pending_due"] = 0
-                await _idle_wait(wake, _next_idle_delay(work["next_check"]))
-                continue
-
-            if not wave_active:
-                wave_active = True
-                status.update({
-                    "state": "جاري الفحص الذكي",
-                    "wave_active": True,
-                    "cycle": int(status.get("cycle", 0)) + 1,
-                    "total": due,
-                    "processed": 0,
-                    "ok": 0,
-                    "failed": 0,
-                    "empty": 0,
-                    "with_messages": 0,
-                    "messages_found": 0,
-                    "errors": {},
-                    "examples": [],
-                })
-            status["state"] = "جاري الفحص الذكي"
-            status["total"] = max(
-                int(status.get("total") or 0),
-                int(status.get("processed") or 0) + due,
-            )
-            status["pending_due"] = due
-            for row in work["rows"]:
-                address = row["email_address"]
-                owner_id = int(row["owner_id"])
-                owner_and_index = mailbox_map.get(address)
-                if not owner_and_index or owner_and_index[0] != owner_id:
-                    # A recently deleted email must not trigger a network call.
-                    await asyncio.to_thread(sync_schedule, connect, list(pairs))
-                    status["processed"] += 1
-                    continue
-                uid, index = owner_and_index
-                latest = user_database.get(str(uid), {}).get("emails") or []
-                if index >= len(latest) or str(latest[index].get("address") or "").lower() != address:
-                    # The member changed mailbox order while a batch was running.
-                    notify_schedule_change(owners_changed=True)
-                    status["processed"] += 1
-                    continue
-                try:
-                    result = await asyncio.to_thread(fetch_all, uid, index)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as error:
-                    print(f"⚠️ خطأ فحص البريد للعضو {uid}: {type(error).__name__}")
-                    result = {"messages": None, "error": "unexpected_error"}
-
-                if isinstance(result, dict):
-                    messages = result.get("messages")
-                    error_code = str(result.get("error") or "mailbox_error")
-                else:
-                    messages = result
-                    error_code = "mailbox_error"
-
-                if isinstance(messages, list):
-                    saved = await asyncio.to_thread(
-                        save_mailbox_snapshot, connect, uid, address, messages
-                    )
-                    if saved:
-                        status["ok"] += 1
-                        status["messages_found"] += len(messages)
-                        if messages:
-                            status["with_messages"] += 1
-                        else:
-                            status["empty"] += 1
-                    else:
-                        messages = None
-                        error_code = "database_error"
-
-                if not isinstance(messages, list):
-                    await asyncio.to_thread(
-                        defer_failed_mailbox, connect, uid, address, error_code
-                    )
-                    status["failed"] += 1
-                    errors = status["errors"]
-                    errors[error_code] = int(errors.get(error_code, 0)) + 1
-                    if len(status["examples"]) < 8:
-                        status["examples"].append({
-                            "owner_id": uid, "email": address,
-                            "error": error_code,
-                        })
+            index = current_index()
+            if index is None:
+                status["skipped"] += 1
                 status["processed"] += 1
+                continue
+            try:
+                result = await asyncio.to_thread(fetch_all, uid, index, address)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                print(f"⚠️ خطأ فحص البريد للعضو {uid}: {type(error).__name__}")
+                result = {"messages": None, "error": "unexpected_error"}
+
+            if current_index() is None:
+                status["skipped"] += 1
+                status["processed"] += 1
+                continue
+            if isinstance(result, dict):
+                messages = result.get("messages")
+                error_code = str(result.get("error") or "mailbox_error")
+            else:
+                messages = result
+                error_code = "mailbox_error"
+
+            if isinstance(messages, list):
+                saved = await asyncio.to_thread(
+                    save_mailbox_snapshot, connect, uid, address, messages
+                )
+                if saved:
+                    status["ok"] += 1
+                    status["messages_found"] += len(messages)
+                    if messages:
+                        status["with_messages"] += 1
+                    else:
+                        status["empty"] += 1
+                else:
+                    messages = None
+                    error_code = "database_error"
+
+            if not isinstance(messages, list):
+                await asyncio.to_thread(
+                    defer_failed_mailbox, connect, uid, address, error_code
+                )
+                status["failed"] += 1
+                errors = status["errors"]
+                errors[error_code] = int(errors.get(error_code, 0)) + 1
+                if len(status["examples"]) < 8:
+                    status["examples"].append({
+                        "owner_id": uid, "email": address,
+                        "error": error_code,
+                    })
+            status["processed"] += 1
+            if status["processed"] < len(targets):
                 await asyncio.sleep(POLL_PAUSE_SECONDS)
                 if error_code in ("http_429", "rate_limited"):
-                    # Cooling down the entire scanner prevents cascading 429s.
                     status["state"] = "تهدئة ضغط mail.tm"
                     await asyncio.sleep(GLOBAL_429_PAUSE_SECONDS)
-                    status["state"] = "جاري الفحص الذكي"
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            status["state"] = "تعثر الفحص"
-            print(f"⚠️ دورة الفحص الذكي: {type(error).__name__}: {error}")
-            await asyncio.sleep(SCHEDULER_ERROR_RETRY_SECONDS)
+                    status["state"] = "جاري الفحص اليدوي"
+        await asyncio.to_thread(_save_completion, lock, status)
+        status["state"] = "اكتمل الفحص اليدوي"
+    except asyncio.CancelledError:
+        status["state"] = "توقف الفحص"
+        raise
+    except Exception as error:
+        status["state"] = "تعثر الفحص اليدوي"
+        print(f"⚠️ تعثر الفحص اليدوي: {type(error).__name__}")
+    finally:
+        status["wave_active"] = False
+        if lock is not None:
+            lock.close()
